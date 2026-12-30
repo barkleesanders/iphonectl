@@ -66,7 +66,7 @@ def normal_screen(app="com.example.notes", locked=False, field="XCUIElementTypeT
         f"GET {BASE}/wda/locked": ok(locked),
         f"GET {BASE}/wda/activeAppInfo": ok({"bundleId": app, "name": "x", "pid": 1}),
         f"GET {BASE}/session/{SID}/element/active": ok(
-            {"ELEMENT": ELEMENT_ID, "element-6066-11e4-a23f-4f9a3f6e8d7c": ELEMENT_ID}
+            {"ELEMENT": ELEMENT_ID, "element-6066-11e4-a52e-4f735466cecf": ELEMENT_ID}
         ),
         f"GET {BASE}/session/{SID}/element/{ELEMENT_ID}/attribute/type": ok(field),
     }
@@ -337,6 +337,17 @@ def test_unreadable_focused_field_refuses_type(phone, key, how):
 def test_unreadable_focused_field_type_with_confirm_is_sent(phone):
     phone.set_screen(broken(normal_screen(), f"GET {BASE}/session/{SID}/element/active", "down"))
     r = phone.run("type", "--confirm", "abc")
+    assert r.returncode == 0, r.stderr
+    assert typed_text(phone.posts()[0]) == "abc"
+
+
+def test_w3c_only_element_reply_is_read(phone):
+    # A WDA that answers with only the W3C WebDriver element key (no legacy ELEMENT).
+    table = normal_screen()
+    table[f"GET {BASE}/session/{SID}/element/active"] = ok(
+        {"element-6066-11e4-a52e-4f735466cecf": ELEMENT_ID})
+    phone.set_screen(table)
+    r = phone.run("type", "abc")
     assert r.returncode == 0, r.stderr
     assert typed_text(phone.posts()[0]) == "abc"
 

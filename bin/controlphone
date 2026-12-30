@@ -200,7 +200,7 @@ elif kind == "bundle":
         out = v["bundleId"].strip()
 elif kind == "element":
     if isinstance(v, dict):
-        e = v.get("ELEMENT") or v.get("element-6066-11e4-a23f-4f9a3f6e8d7c")
+        e = v.get("ELEMENT") or v.get("element-6066-11e4-a52e-4f735466cecf")
         if isinstance(e, str) and re.fullmatch(r"[A-Za-z0-9._-]+", e):
             out = e
 elif kind == "string":
