@@ -135,18 +135,169 @@ wda_post() {  # path json
     || die "WDA call failed ($1) — is WDA running and the session fresh? (curl $(wda_base)/status)"
 }
 
+# ---------------------------------------------------------------------------
+# Safety gate for tap / swipe / type.
+#
+# Before anything is posted to WDA, ask WDA what is on screen:
+#   GET /wda/locked                         lock state
+#   GET /wda/activeAppInfo  (value.bundleId) foreground app
+#   GET /session/<sid>/element/active        focused element (type only)
+#   GET /session/<sid>/element/<id>/attribute/type
+# Rules:
+#   - type on a locked phone is always refused (exit 4). No override. If the lock
+#     state cannot be read, type is refused the same way, because it may be locked.
+#   - type into an XCUIElementTypeSecureTextField, or tap/swipe/type while a
+#     protected (payment / wallet / banking) app is in front, is refused with exit 3
+#     unless that one call carries --confirm.
+#   - if the lock state (tap/swipe), the foreground app or (type) the focused
+#     field's type cannot be read, refuse with exit 3 (fail closed) and say which
+#     check failed; --confirm on that call overrides.
+# --confirm is only a command-line flag of the current call: it is never read from
+# the environment, never written to disk, and never sent to the phone as text.
+# Refusal messages never contain the text that would have been typed.
+# ---------------------------------------------------------------------------
+
+# Built-in protected bundle ids. Extend with CONTROLPHONE_PROTECTED_APPS
+# (comma- or space-separated bundle ids). Matching is case-insensitive.
+PROTECTED_APPS_BUILTIN="com.apple.Passbook com.apple.PassbookUIService com.paypal.ppmobile net.kortina.labs.Venmo com.squareup.cash com.zellepay.zelle com.chase com.vilcsak.bitcoin2"
+
+EXIT_NEEDS_CONFIRM=3
+EXIT_REFUSED=4
+
+refuse() {  # exit-code message
+  local code="$1"; shift
+  printf 'controlphone: refused: %s\n' "$*" >&2
+  exit "$code"
+}
+needs_confirm() {
+  refuse "$EXIT_NEEDS_CONFIRM" "$* — re-run this one command with --confirm if you mean it"
+}
+
+wda_get() {  # path -> JSON body on stdout, non-zero on any failure
+  curl -fsS -m 5 "$(wda_base)$1" 2>/dev/null
+}
+
+# Read a field from a WDA JSON reply on stdin. Prints the value and exits 0, or exits 1.
+#   json_get locked     -> "true" / "false" (value must be a JSON boolean)
+#   json_get bundle     -> value.bundleId (non-empty string)
+#   json_get element    -> element id from value.ELEMENT or the W3C element key
+#   json_get string     -> value (non-empty string)
+json_get() {
+  python3 -c '
+import sys, json, re
+kind = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+v = d.get("value") if isinstance(d, dict) else None
+out = None
+if kind == "locked":
+    if isinstance(v, bool):
+        out = "true" if v else "false"
+elif kind == "bundle":
+    if isinstance(v, dict) and isinstance(v.get("bundleId"), str) and v["bundleId"].strip():
+        out = v["bundleId"].strip()
+elif kind == "element":
+    if isinstance(v, dict):
+        e = v.get("ELEMENT") or v.get("element-6066-11e4-a23f-4f9a3f6e8d7c")
+        if isinstance(e, str) and re.fullmatch(r"[A-Za-z0-9._-]+", e):
+            out = e
+elif kind == "string":
+    if isinstance(v, str) and v.strip():
+        out = v.strip()
+if out is None:
+    sys.exit(1)
+print(out)
+' "$1"
+}
+
+is_protected_app() {  # bundle-id
+  local want; want="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  [ -n "$want" ] || return 1
+  local list ids b
+  list="$(printf '%s %s' "$PROTECTED_APPS_BUILTIN" "${CONTROLPHONE_PROTECTED_APPS:-}" | tr ',;' '  ' | tr '[:upper:]' '[:lower:]')"
+  read -r -a ids <<<"$list" || true
+  for b in ${ids[@]+"${ids[@]}"}; do
+    if [ "$b" = "$want" ]; then return 0; fi
+  done
+  return 1
+}
+
+# safety_gate <tap|swipe|type> <confirm 0|1>
+safety_gate() {
+  local action="$1" confirm="$2"
+  session_up || die "needs Path B running (WDA + session). See: controlphone help"
+  local sid; sid="$(cat "$SESSION_FILE")"
+
+  # 1. Lock state.
+  local locked
+  locked="$(wda_get /wda/locked | json_get locked)" || locked=""
+  if [ "$action" = type ]; then
+    [ -n "$locked" ] || refuse "$EXIT_REFUSED" "could not read the lock state (GET /wda/locked); type is never sent to a phone that may be locked"
+    [ "$locked" = false ] || refuse "$EXIT_REFUSED" "the phone is locked; type is never sent to a locked phone (no override)"
+  elif [ -z "$locked" ] && [ "$confirm" != 1 ]; then
+    needs_confirm "could not read the lock state (GET /wda/locked)"
+  fi
+
+  # 2. Foreground app.
+  local app
+  app="$(wda_get /wda/activeAppInfo | json_get bundle)" || app=""
+  if [ "$confirm" != 1 ]; then
+    [ -n "$app" ] || needs_confirm "could not read the foreground app (GET /wda/activeAppInfo)"
+    if is_protected_app "$app"; then
+      needs_confirm "$app is in front, a protected payment / wallet / banking app; $action not sent"
+    fi
+  fi
+
+  # 3. Focused field (type only).
+  if [ "$action" = type ] && [ "$confirm" != 1 ]; then
+    local el ftype=""
+    if el="$(wda_get "/session/$sid/element/active" | json_get element)"; then
+      ftype="$(wda_get "/session/$sid/element/$el/attribute/type" | json_get string)" || ftype=""
+    fi
+    [ -n "$ftype" ] || needs_confirm "could not read the focused field's type (GET /session/<sid>/element/active)"
+    if [ "$ftype" = XCUIElementTypeSecureTextField ]; then
+      needs_confirm "the focused field is a secure (password) field"
+    fi
+  fi
+  return 0
+}
+
+# Split "--confirm" out of a command's arguments. Sets CONFIRM (0/1) and the
+# array GATE_ARGS. A bare "--" ends option parsing: everything after it is
+# literal (so `type -- --confirm` types the word and does not confirm).
+parse_gate_args() {
+  CONFIRM=0; GATE_ARGS=()
+  local literal=0 a
+  for a in "$@"; do
+    if [ "$literal" = 0 ] && [ "$a" = "--" ]; then literal=1; continue; fi
+    if [ "$literal" = 0 ] && [ "$a" = "--confirm" ]; then CONFIRM=1; continue; fi
+    GATE_ARGS+=("$a")
+  done
+}
+
 cmd_tap() {
-  [ $# -ge 2 ] || die "usage: controlphone tap <x> <y>   (points)"
+  local CONFIRM GATE_ARGS; parse_gate_args "$@"
+  set -- ${GATE_ARGS[@]+"${GATE_ARGS[@]}"}
+  [ $# -ge 2 ] || die "usage: controlphone tap [--confirm] <x> <y>   (points)"
+  safety_gate tap "$CONFIRM"
   wda_post /wda/tap "{\"x\":$1,\"y\":$2}" && echo "tapped $1,$2"
 }
 
 cmd_swipe() {
-  [ $# -ge 4 ] || die "usage: controlphone swipe <x1> <y1> <x2> <y2>   (points)"
+  local CONFIRM GATE_ARGS; parse_gate_args "$@"
+  set -- ${GATE_ARGS[@]+"${GATE_ARGS[@]}"}
+  [ $# -ge 4 ] || die "usage: controlphone swipe [--confirm] <x1> <y1> <x2> <y2>   (points)"
+  safety_gate swipe "$CONFIRM"
   wda_post /wda/dragfromtoforduration "{\"fromX\":$1,\"fromY\":$2,\"toX\":$3,\"toY\":$4,\"duration\":0.3}" && echo "swiped"
 }
 
 cmd_type() {
-  [ $# -ge 1 ] || die "usage: controlphone type <text>"
+  local CONFIRM GATE_ARGS; parse_gate_args "$@"
+  set -- ${GATE_ARGS[@]+"${GATE_ARGS[@]}"}
+  [ $# -ge 1 ] || die "usage: controlphone type [--confirm] [--] <text>"
+  safety_gate type "$CONFIRM"
   local j; j="$(python3 -c 'import json,sys;print(json.dumps({"value":list(" ".join(sys.argv[1:]))}))' "$@")"
   wda_post /wda/keys "$j" && echo "typed"
 }
@@ -165,13 +316,25 @@ WORKS OVER USB WITH NO TUNNEL (go-ios lockdownd + xcrun devicectl):
   open <name|bundle-id>   Launch an app on the phone   (e.g. controlphone open Muse)
 
 NEEDS PATH B (WebDriverAgent) RUNNING  —  iphonectl-setup up:
-  screenshot [out.png]    Capture the screen
-  tap <x> <y>             Tap at screen coordinates
-  type <text>             Type text into the focused field
+  screenshot [out.png]                 Capture the screen
+  tap [--confirm] <x> <y>              Tap at screen coordinates (points)
+  swipe [--confirm] <x1> <y1> <x2> <y2>  Swipe between two points
+  type [--confirm] [--] <text>         Type text into the focused field
 
   help                    This text
 
-ENV: UDID=<udid> targets a specific device; GOIOS / PP_CLI override tool paths.
+SAFETY GATE (tap / swipe / type): before sending, controlphone asks WDA for the
+lock state, the foreground app and (for type) the focused field.
+  exit 4  type on a locked phone, or when the lock state can't be read. No override.
+  exit 3  type into a secure (password) field; tap/swipe/type while a payment,
+          wallet or banking app is in front; or a check that couldn't be read.
+          Re-run that one command with --confirm to send it anyway.
+  --confirm applies to that single call only. It is never read from the
+  environment, never saved, and never typed. Use `type -- <text>` to type text
+  that starts with "--".
+
+ENV: UDID=<udid> targets a specific device; GOIOS / PP_CLI override tool paths;
+     CONTROLPHONE_PROTECTED_APPS="id1,id2" adds bundle ids to the protected list.
 EOF
 }
 

@@ -35,3 +35,7 @@ CLAUDE.md
 **/AGENTS.md
 **/CLAUDE.md
 vendor/
+
+# Python test caches
+__pycache__/
+.pytest_cache/
