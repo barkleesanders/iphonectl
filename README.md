@@ -108,6 +108,56 @@ Every command has `--json`, `--select`, `--dry-run`, `--stdin`. The MCP server a
 `wda/build/iphonectl-pp-mcp-darwin-arm64.mcpb` exposes every command as an MCP tool, so an
 agent gets the same surface.
 
+## controlphone safety gate (tap / swipe / type)
+
+`bin/controlphone tap`, `swipe` and `type` no longer post blindly to WebDriverAgent.
+Before sending anything they ask WDA what is on screen:
+
+- `GET /wda/locked` for the lock state
+- `GET /wda/activeAppInfo` for the foreground app (`value.bundleId`)
+- for `type` only, `GET /session/<sid>/element/active` and then that element's
+  `type` attribute, for the focused field
+
+| Situation | Result |
+|---|---|
+| `type` while the phone is locked | refused, exit **4**, no override |
+| `type` when the lock state can't be read | refused, exit **4**, no override (it may be locked) |
+| `type` into an `XCUIElementTypeSecureTextField` | refused, exit **3**, unless `--confirm` |
+| `tap` / `swipe` / `type` while a protected app is in front | refused, exit **3**, unless `--confirm` |
+| `tap` / `swipe` when the lock state can't be read | refused, exit **3**, unless `--confirm` |
+| foreground app can't be read | refused, exit **3**, unless `--confirm` |
+| `type` when the focused field's type can't be read | refused, exit **3**, unless `--confirm` |
+| anything else | sent as before |
+
+Every refusal names the check that stopped it and never prints the text that would have
+been typed. Nothing is posted to `/wda/tap`, `/wda/dragfromtoforduration` or `/wda/keys`
+on a refusal.
+
+```bash
+controlphone tap 200 700                  # ordinary app: sent
+controlphone tap --confirm 200 700        # Wallet / Apple Pay sheet in front: sent only with --confirm
+controlphone type --confirm 'hunter2'     # secure field: sent only with --confirm
+controlphone type -- --literal-dashes     # text after "--" is typed as-is
+```
+
+`--confirm` covers only the call it is on. It is stripped from the arguments before
+anything is typed, it is never read from an environment variable, and nothing is written
+to disk, so the next call is gated again.
+
+Protected apps built in: `com.apple.Passbook` (Wallet), `com.apple.PassbookUIService`
+(Apple Pay sheet), PayPal, Venmo, Cash App, Zelle, Chase and Coinbase. Add your own
+bank or payment apps by bundle id (find them with `controlphone apps <name>`):
+
+```bash
+export CONTROLPHONE_PROTECTED_APPS="com.example.mybank,com.example.brokerage"
+```
+
+Tests run on any machine with no phone attached (they use a stub `curl`):
+
+```bash
+python3 -m pytest tests/
+```
+
 ## WebDriverAgent setup — full walkthrough
 
 WDA is an Apple **XCUITest** runner that stands up an HTTP server (default `:8100`) on the
