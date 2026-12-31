@@ -97,6 +97,9 @@ cmd_forward() {
   info "forwarding ${WDA_HOST}:${WDA_PORT} -> device:8100 (backgrounds; log -> $LOG_DIR/forward.log)"
   nohup "$GOIOS" forward "$WDA_PORT" 8100 "$uf" >"$LOG_DIR/forward.log" 2>&1 &
   echo $! > "$STATE_DIR/forward.pid"
+  # Record the local port so controlphone reaches WDA here (it falls back to 8102
+  # when $STATE_DIR/port is missing). Replaces any value left by an earlier run.
+  printf '%s\n' "$WDA_PORT" > "$STATE_DIR/port"
   sleep 2
   ok "port forward up on $WDA_BASE"
 }
@@ -155,6 +158,8 @@ cmd_down() {
       rm -f "$STATE_DIR/$p.pid"
     fi
   done
+  # The forward is gone, so drop its recorded port: a later run must not use a stale one.
+  rm -f "$STATE_DIR/port"
   info "tunnel (sudo) must be stopped in its own terminal (Ctrl-C) or: sudo $GOIOS tunnel stopagent"
 }
 
@@ -209,13 +214,13 @@ COMMANDS
   tunnel      Start the iOS-17+ USB tunnel (runs sudo, stays in foreground)
   install     Sign + install WebDriverAgent on the device (needs signing assets)
   run         Launch WDA on the device (background)
-  forward     Forward ${WDA_HOST}:${WDA_PORT} -> device:8100 (background)
+  forward     Forward ${WDA_HOST}:${WDA_PORT} -> device:8100 (background); records the port in $STATE_DIR/port
   status      Probe $WDA_BASE/status
   session     Create a WDA session and cache its id at $SESSION_FILE
   up          preflight -> run -> forward -> status -> session (tunnel must already be running)
   wda         RECOMMENDED: build+run WDA via xcodebuild (ASC-key auto-provisioning),
               forward to a free port, create a session. Needs the tunnel running.
-  down        Stop background runwda + forward processes
+  down        Stop background runwda + forward processes and remove $STATE_DIR/port
   help        This text
 
 ONE-TIME SIGNING SETUP (device install only; simulators do not need this)
