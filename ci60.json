@@ -1,0 +1,13 @@
+{
+  "hard_limit_seconds": 60,
+  "slow_threshold": 10,
+  "test_command": "make test",
+  "nightly": {
+    "tier": "nightly",
+    "patterns": [
+      "e2e",
+      "slow"
+    ],
+    "slow_threshold": 10
+  }
+}
